@@ -1,10 +1,13 @@
 """Motor de download de midia via yt-dlp."""
 
+import os
+import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 DEFAULT_OUTPUT_DIR = Path("downloads")
@@ -15,11 +18,56 @@ DEFAULT_VIDEO_QUAL = "best"
 DEFAULT_RETRIES = 10
 DEFAULT_CONCURRENT = 4
 
-AUDIO_FORMATS = {"mp3", "m4a", "aac", "flac", "opus", "wav", "vorbis"}
-VIDEO_QUALS = {"best", "360", "480", "720", "1080", "1440", "2160"}
+# Listas ordenadas (usadas na interface) e conjuntos (usados na validacao)
+AUDIO_FORMAT_ORDER = ("mp3", "m4a", "aac", "flac", "opus", "wav", "vorbis")
+VIDEO_QUAL_ORDER = ("best", "2160", "1440", "1080", "720", "480", "360")
+AUDIO_FORMATS = set(AUDIO_FORMAT_ORDER)
+VIDEO_QUALS = set(VIDEO_QUAL_ORDER)
 BROWSER_LIST = {
     "brave", "chrome", "edge", "firefox", "opera", "safari", "vivaldi",
 }
+
+
+DEFAULT_ALLOWED_DOMAINS = (
+    "youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+)
+MAX_SEARCH_LEN = 200
+_SEARCH_RE = re.compile(r"^(ytsearch|ytsearchdate)\d{0,3}:[^\r\n]+$")
+PLAYLIST_ITEMS_RE = re.compile(r"^[\d\s,:\-]{1,100}$")
+
+
+def allowed_domains() -> tuple[str, ...]:
+    """Dominios aceitos pela API web (HYPERDL_ALLOWED_DOMAINS="a.com,b.com")."""
+    raw = os.environ.get("HYPERDL_ALLOWED_DOMAINS", "")
+    custom = tuple(d.strip().lower().lstrip(".") for d in raw.split(",") if d.strip())
+    return custom or DEFAULT_ALLOWED_DOMAINS
+
+
+def is_allowed_url(url: str) -> bool:
+    """Regra estrita usada pela API: so dominios permitidos (anti-SSRF).
+
+    O yt-dlp tem um extrator generico que baixa de QUALQUER URL; sem esta
+    checagem, a API serviria de proxy para a rede interna do servidor
+    (ex.: http://169.254.169.254/ ou http://localhost:...).
+    """
+    url = (url or "").strip()
+    if not url or len(url) > 2048:
+        return False
+    if _SEARCH_RE.match(url):
+        return len(url) <= MAX_SEARCH_LEN
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        parsed.port  # noqa: B018 - valida a porta (levanta ValueError se invalida)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not host:
+        return False
+    if parsed.username or parsed.password:
+        return False
+    return any(host == d or host.endswith("." + d) for d in allowed_domains())
 
 
 class DownloadMode(Enum):

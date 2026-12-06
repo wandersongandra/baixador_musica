@@ -1,11 +1,23 @@
 """Gerenciamento de preferencias do usuario persistidas em settings.json."""
 
 import json
+import os
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def data_dir() -> Path:
+    """Pasta onde ficam downloads/, separado/ e settings.json.
+
+    Por padrao e a raiz do projeto (comportamento historico). Em producao,
+    defina HYPERDL_DATA_DIR para apontar para um volume dedicado.
+    """
+    custom = os.environ.get("HYPERDL_DATA_DIR", "").strip()
+    return Path(custom).expanduser().resolve() if custom else PROJECT_ROOT
 
 
 class SettingsManager:
@@ -35,12 +47,14 @@ class SettingsManager:
         with self._lock:
             self._data.update(values)
             try:
-                self.path.write_text(
-                    json.dumps(self._data, indent=2, ensure_ascii=False),
-                    encoding="utf-8",
-                )
+                # Escrita atomica: evita settings.json truncado se o processo cair
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp = tempfile.mkstemp(dir=self.path.parent, suffix=".tmp")
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(self._data, f, indent=2, ensure_ascii=False)
+                os.replace(tmp, self.path)
             except OSError:
                 pass
 
 
-settings = SettingsManager(PROJECT_ROOT / "settings.json")
+settings = SettingsManager(data_dir() / "settings.json")
