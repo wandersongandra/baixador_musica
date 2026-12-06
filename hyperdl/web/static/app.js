@@ -16,15 +16,30 @@ const state = {
 };
 
 const STATUS_LABEL = {
-  queued: "fila",
-  running: "rodando",
-  completed: "concluido",
-  failed: "falhou",
-  cancelled: "cancelado",
+  queued: "Na fila",
+  running: "Em andamento",
+  completed: "Concluído",
+  failed: "Falhou",
+  cancelled: "Cancelado",
   downloading: "baixando",
   processing: "processando",
   finished: "ok",
 };
+
+const KIND_LABEL = { download: "Download", split: "Separação" };
+
+/* Larguras de barra via CSSOM (a CSP nao permite atributos style inline).
+   Cada barra parte da largura anterior (data-from) para animar o avanco. */
+function applyWidths(root) {
+  root.querySelectorAll("[data-w]").forEach((el) => {
+    const to = el.dataset.w;
+    if (el.dataset.from !== undefined) {
+      el.style.width = `${el.dataset.from}%`;
+      void el.offsetWidth; // forca o layout para a transicao partir do valor antigo
+    }
+    el.style.width = `${to}%`;
+  });
+}
 
 const svg = (name) => `<svg class="icon"><use href="#${name}"></use></svg>`;
 
@@ -34,7 +49,7 @@ function showToast(msg, type = "success") {
   const wrap = $("#toast-wrap");
   const el = document.createElement("div");
   el.className = `toast ${type}`;
-  const icon = type === "success" ? "i-check" : type === "error" ? "i-alert" : "i-zap";
+  const icon = type === "success" ? "i-check" : type === "error" ? "i-alert" : "i-info";
   el.innerHTML = `${svg(icon)}<div>${esc(msg)}</div>`;
   wrap.appendChild(el);
   setTimeout(() => {
@@ -76,7 +91,15 @@ async function api(path, opts = {}) {
   });
   if (!res.ok) {
     let msg = res.statusText;
-    try { msg = (await res.json()).detail || msg; } catch { /* ignore */ }
+    try {
+      const detail = (await res.json()).detail;
+      if (Array.isArray(detail)) {
+        // Erros de validacao (422): mostra as mensagens em texto legivel
+        msg = detail.map((d) => String(d.msg || d).replace(/^Value error, /, "")).join("; ");
+      } else if (detail) {
+        msg = detail;
+      }
+    } catch { /* ignore */ }
     throw new Error(msg);
   }
   return res.json();
@@ -89,10 +112,10 @@ async function loadHealth() {
     const h = await api("/api/health");
     $("#ver").textContent = h.version;
     $("#health").innerHTML =
-      `<span class="pill ${h.ffmpeg ? "ok" : "bad"}"><i></i>ffmpeg</span>` +
-      `<span class="pill ${h.yt_dlp ? "ok" : "bad"}"><i></i>yt-dlp</span>`;
+      `<span class="pill ${h.ffmpeg ? "ok" : "bad"}"><i></i>ffmpeg${h.ffmpeg ? "" : " ausente"}</span>` +
+      `<span class="pill ${h.yt_dlp ? "ok" : "bad"}"><i></i>yt-dlp${h.yt_dlp ? "" : " ausente"}</span>`;
   } catch {
-    $("#health").innerHTML = `<span class="pill bad"><i></i>servidor</span>`;
+    $("#health").innerHTML = `<span class="pill bad"><i></i>servidor indisponível</span>`;
   }
 }
 
@@ -108,7 +131,7 @@ function renderItems(job) {
     const label = STATUS_LABEL[st] || st;
     const cls = st === "failed" ? "err" : st === "finished" ? "ok" : "";
     const mini = st === "downloading" && it.percent > 0
-      ? `<div class="mini"><div style="width:${Math.min(100, it.percent)}%"></div></div>`
+      ? `<div class="mini"><div data-w="${Math.min(100, it.percent).toFixed(1)}"></div></div>`
       : "";
     return `<div class="job-item ${cls}">
       <span class="dot ${st}"></span>
@@ -139,8 +162,8 @@ function jobSnapshot(job) {
 function renderJob(job) {
   const prev = state.jobs.get(job.id);
   const snap = jobSnapshot(job);
-  const changed = !prev || prev._snap !== snap;
-  state.jobs.set(job.id, { ...prev, ...job, _snap: snap });
+  let changed = !prev || prev._snap !== snap;
+  state.jobs.set(job.id, { ...prev, ...job, _snap: snap, _pct: Math.min(100, Math.max(0, job.progress || 0)) });
 
   let card = document.querySelector(`[data-job="${job.id}"]`);
   if (!card) {
@@ -151,6 +174,7 @@ function renderJob(job) {
     changed = true;
   }
   if (!changed) return;
+  const prevPct = prev && typeof prev._pct === "number" ? prev._pct : 0;
 
   const cur = job.current || {};
   const pct = Math.min(100, Math.max(0, job.progress || 0));
@@ -172,7 +196,7 @@ function renderJob(job) {
     }
   }
   if (job.kind === "split" && job.result && job.result.tracks && job.result.tracks.length) {
-    extra += `<div class="job-msg">${job.result.track_count} faixas em ${job.result.output_dir || ""}</div>`;
+    extra += `<div class="job-msg">${job.result.track_count} faixas em ${esc(job.result.output_dir || "")}</div>`;
     extra += `<div>` + job.result.tracks
       .map((t) => {
         const rel = encodeURIComponent(t.replace(/\\/g, "/"));
@@ -189,12 +213,12 @@ function renderJob(job) {
 
   card.innerHTML = `
     <div class="job-head">
-      <span class="job-kind">${svg(kindIcon)}${job.kind}</span>
+      <span class="job-kind">${svg(kindIcon)}${KIND_LABEL[job.kind] || job.kind}</span>
       <div class="job-title">${esc(cur.title || job.message || "")}</div>
       <span class="status ${job.status}">${STATUS_LABEL[job.status] || job.status}</span>
     </div>
     ${running ? `
-      <div class="bar"><div style="width:${pct}%"></div></div>
+      <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct.toFixed(0)}"><div data-w="${pct.toFixed(1)}" data-from="${prevPct.toFixed(1)}"></div></div>
       <div class="job-msg">${pct.toFixed(0)}% ${detail ? "| " + esc(detail) : ""}</div>
     ` : ""}
     ${job.kind === "download" ? renderItems(job) : ""}
@@ -207,10 +231,12 @@ function renderJob(job) {
     </div>
   `;
 
+  applyWidths(card);
+
   card.querySelector("[data-act='cancel']")?.addEventListener("click", async () => {
     try {
       await api(`/api/jobs/${id}/cancel`, { method: "POST" });
-      showToast("Cancelando processo...", "info");
+      showToast("Cancelando processo…", "info");
     } catch (e) { console.error(e); }
   });
   card.querySelector("[data-act='delete']")?.addEventListener("click", async () => {
@@ -237,7 +263,7 @@ async function pollJobs() {
       const old = state.jobs.get(job.id);
       renderJob(job);
       if (old && old.status !== job.status && job.status === "completed") {
-        showToast(job.kind === "download" ? "Download concluido" : "Faixas separadas", "success");
+        showToast(job.kind === "download" ? "Download concluído" : "Faixas separadas", "success");
       }
     });
     state.jobs.forEach((j, id) => {
@@ -367,7 +393,7 @@ function renderFiles() {
   $("#crumbs").innerHTML = `<a data-nav="">raiz</a>` +
     parts.map((p, i) => {
       const path = parts.slice(0, i + 1).join("/");
-      return `<a data-nav="${path}">${esc(p)}</a>`;
+      return `<a data-nav="${esc(path)}">${esc(p)}</a>`;
     }).join(`<span>›</span>`);
 
   rows.forEach((e) => {
@@ -390,8 +416,8 @@ function renderFiles() {
         <td class="size">${fmtBytes(e.size)}</td>
         <td class="size">${fmtDate(e.modified)}</td>
         <td class="td-actions">
-          <a class="icon-btn green" href="${href}" title="Baixar">${svg("i-download")}</a>
-          <button class="icon-btn purple" data-use="${esc(e.path)}" title="Usar no separador">${svg("i-split")}</button>
+          <a class="icon-btn green" href="${href}" title="Baixar" aria-label="Baixar ${esc(e.name)}">${svg("i-download")}</a>
+          <button class="icon-btn purple" data-use="${esc(e.path)}" title="Usar no separador" aria-label="Usar ${esc(e.name)} no separador">${svg("i-split")}</button>
         </td>`;
       tr.querySelector("[data-use]").addEventListener("click", () => {
         $("#split-file").value = e.path;
@@ -518,7 +544,11 @@ function initModeSeg() {
 
   function setMode(value) {
     select.value = value;
-    segBtns.forEach((b) => b.classList.toggle("active", b.dataset.mode === value));
+    segBtns.forEach((b) => {
+      const on = b.dataset.mode === value;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
     select.dispatchEvent(new Event("change"));
   }
 
@@ -548,7 +578,7 @@ function initForms() {
     try {
       await api("/api/download", { method: "POST", body: JSON.stringify(body) });
       $("#urls").value = "";
-      showToast(`${urls.length} URL(s) adicionada(s) a fila`, "success");
+      showToast(`${urls.length} URL(s) adicionada(s) à fila`, "success");
       saveSettings();
     } catch (e) { showToast(e.message, "error"); }
   });
@@ -556,7 +586,7 @@ function initForms() {
   $("#form-split").addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const file = $("#split-file").value.trim();
-    if (!file) { showToast("Informe o arquivo de audio (ou arraste-o acima)", "error"); return; }
+    if (!file) { showToast("Informe o arquivo de áudio (ou arraste-o acima)", "error"); return; }
     const body = {
       file,
       output_dir: fallback("#split-output", "split_dir") || "separado",
@@ -573,7 +603,7 @@ function initForms() {
     };
     try {
       await api("/api/split", { method: "POST", body: JSON.stringify(body) });
-      showToast("Separacao iniciada", "success");
+      showToast("Separação iniciada", "success");
       saveSettings();
     } catch (e) { showToast(e.message, "error"); }
   });
@@ -595,8 +625,8 @@ document.addEventListener("DOMContentLoaded", () => {
   initModeSeg();
   initForms();
   initDropzone();
-  loadDefaults();
-  loadSettings();
+  // As listas (selects) precisam existir antes de aplicar as preferencias salvas
+  loadDefaults().then(loadSettings);
   loadHealth();
   loadFiles();
   pollJobs();

@@ -6,6 +6,11 @@ import sys
 from pathlib import Path
 
 from hyperdl.cli.common import (
+    C_BOLD,
+    C_CYAN,
+    C_GRAY,
+    C_GREEN,
+    C_RED,
     c,
     enable_ansi_colors,
     log_error,
@@ -14,11 +19,6 @@ from hyperdl.cli.common import (
     log_warn,
     print_banner,
     print_report_bar,
-    C_BOLD,
-    C_CYAN,
-    C_GRAY,
-    C_GREEN,
-    C_RED,
 )
 from hyperdl.core import downloader as dl
 from hyperdl.core.utils import ensure_ffmpeg, ensure_yt_dlp, format_bytes, format_duration
