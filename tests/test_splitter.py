@@ -75,3 +75,41 @@ def test_find_audio_files(tmp_path):
     (tmp_path / "sub" / "c.flac").touch()
     assert len(splitter.find_audio_files(tmp_path)) == 1
     assert len(splitter.find_audio_files(tmp_path, recursive=True)) == 2
+
+
+def make_three_track_wav(path: Path) -> None:
+    """Gera audio de 22s: 3 tons de 6s separados por 2s de silencio."""
+    cmd = [
+        "ffmpeg", "-y",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
+        "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100:duration=2",
+        "-f", "lavfi", "-i", "sine=frequency=660:duration=6",
+        "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100:duration=2",
+        "-f", "lavfi", "-i", "sine=frequency=880:duration=6",
+        "-filter_complex", "[0][1][2][3][4]concat=n=5:v=0:a=1",
+        str(path),
+    ]
+    subprocess.run(cmd, capture_output=True, check=True, timeout=60)
+
+
+def test_split_three_tracks_unique_names_and_no_overlap(tmp_path):
+    wav = tmp_path / "tres.wav"
+    make_three_track_wav(wav)
+    cfg = splitter.SplitConfig(output_dir=tmp_path / "out", fmt="wav", min_track=5.0)
+    result = splitter.split_file(wav, cfg)
+    assert result.success, result.error
+    assert result.track_count == 3
+    names = sorted(t.name for t in result.tracks)
+    assert names == ["faixa_01.wav", "faixa_02.wav", "faixa_03.wav"]
+    # nenhuma faixa deve passar muito de 6s de tom + margens (sem "vazar" na vizinha)
+    for t in result.tracks:
+        assert splitter.probe_audio(t)["duration"] < 6.6
+
+
+def test_split_rejects_invalid_threshold_and_prefix(tmp_path):
+    wav = tmp_path / "x.wav"
+    wav.write_bytes(b"x")
+    bad_thr = splitter.split_file(wav, splitter.SplitConfig(threshold="-40dB,x=1"))
+    assert not bad_thr.success and "Threshold" in bad_thr.error
+    bad_pre = splitter.split_file(wav, splitter.SplitConfig(prefix="../x"))
+    assert not bad_pre.success and "Prefixo" in bad_pre.error
