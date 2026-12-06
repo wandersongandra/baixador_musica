@@ -7,11 +7,16 @@ import uuid
 _ACTIVE = {"queued", "running"}
 
 
+class TooManyJobs(Exception):
+    """Limite de jobs ativos (na fila ou rodando) atingido."""
+
+
 class JobManager:
-    def __init__(self, max_jobs: int = 50):
+    def __init__(self, max_jobs: int = 50, max_active: int = 10):
         self._jobs: dict[str, dict] = {}
         self._lock = threading.Lock()
         self._max = max_jobs
+        self._max_active = max_active
 
     def create(self, kind: str, **extra) -> dict:
         job = {
@@ -32,6 +37,11 @@ class JobManager:
             **extra,
         }
         with self._lock:
+            active = sum(1 for j in self._jobs.values() if j["status"] in _ACTIVE)
+            if active >= self._max_active:
+                raise TooManyJobs(
+                    f"Ha {active} processos ativos; aguarde ou cancele algum."
+                )
             self._jobs[job["id"]] = job
             self._trim()
         return job

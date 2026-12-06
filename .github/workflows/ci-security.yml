@@ -35,6 +35,9 @@ jobs:
       - name: Install project and test dependencies
         run: pip install -e ".[dev]"
 
+      - name: Lint
+        run: ruff check .
+
       - name: Run tests
         run: pytest -q
 

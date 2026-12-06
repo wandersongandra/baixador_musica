@@ -5,6 +5,10 @@ import sys
 from pathlib import Path
 
 from hyperdl.cli.common import (
+    C_BOLD,
+    C_CYAN,
+    C_GREEN,
+    C_RED,
     c,
     enable_ansi_colors,
     log_error,
@@ -12,10 +16,6 @@ from hyperdl.cli.common import (
     log_ok,
     print_banner,
     print_report_bar,
-    C_BOLD,
-    C_CYAN,
-    C_GREEN,
-    C_RED,
 )
 from hyperdl.core import splitter as sp
 from hyperdl.core.utils import ensure_ffmpeg

@@ -4,9 +4,10 @@ import json
 import re
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 AUDIO_EXTENSIONS = {
     ".mp3", ".flac", ".wav", ".aac", ".ogg", ".m4a", ".opus", ".wma",
@@ -31,6 +32,20 @@ DEFAULT_PREFIX = "faixa"
 DEFAULT_DIGITS = 2
 DEFAULT_FORMAT = "mp3"
 DEFAULT_OUTPUT_DIR = "separado"
+
+
+THRESHOLD_RE = re.compile(r"^-?\d+(\.\d+)?(dB)?$")
+PREFIX_RE = re.compile(r"^[\w\-]{1,40}$")
+
+
+def is_valid_threshold(value: str) -> bool:
+    """Aceita apenas valores como ``-40dB``/``-35.5``; evita injetar filtros no ffmpeg."""
+    return bool(THRESHOLD_RE.match(value or ""))
+
+
+def is_valid_prefix(value: str) -> bool:
+    """Prefixo vira parte do nome do arquivo: sem separadores de caminho."""
+    return bool(PREFIX_RE.match(value or ""))
 
 
 @dataclass
@@ -165,26 +180,35 @@ def build_segments(
     lead_out: float = DEFAULT_LEAD_OUT,
     min_track: float = DEFAULT_MIN_TRACK,
 ) -> list[Segment]:
-    cut_points: list[float] = []
-    for _, silence_end in silences:
-        cut_points.append(silence_end + lead_in)
+    """Converte silencios detectados em segmentos (faixas).
 
+    Cada faixa termina ``lead_out`` segundos depois do inicio do silencio e a
+    proxima comeca ``lead_in`` segundos antes do fim dele. Quando a soma das
+    margens ultrapassa a duracao do silencio, o corte e feito no meio dele, de
+    modo que as faixas nunca se sobrepoem nem "vazam" para a vizinha.
+    Silencios que produziriam uma faixa menor que ``min_track`` sao ignorados.
+    """
     segments: list[Segment] = []
     start = 0.0
-    for i, end in enumerate(cut_points):
+    for sil_start, sil_end in silences:
+        if sil_end <= sil_start:
+            continue
+        end = sil_start + lead_out
+        next_start = max(0.0, sil_end - lead_in)
+        if end > next_start:
+            end = next_start = (sil_start + sil_end) / 2
+
+        if sil_start <= 0.01:
+            # Silencio no comeco do arquivo: apenas descarta ate o primeiro som.
+            start = next_start
+            continue
         if end - start >= min_track:
-            segments.append(
-                Segment(start=max(0, start - lead_out), end=end, index=i)
-            )
-            start = end
+            segments.append(Segment(start=start, end=end, index=len(segments)))
+            start = next_start
 
     if total_duration - start >= min_track:
         segments.append(
-            Segment(
-                start=max(0, start - lead_out),
-                end=total_duration,
-                index=len(segments),
-            )
+            Segment(start=start, end=total_duration, index=len(segments))
         )
 
     return segments
@@ -221,13 +245,19 @@ def split_audio(
             "-map_metadata", "0",
         ] + codec_args + [str(out_path)]
 
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-        if result.returncode != 0 or not out_path.exists():
-            err_detail = result.stderr.strip().splitlines()
-            err_detail = err_detail[-1] if err_detail else "falha no ffmpeg"
-            errors.append(f"{out_name}: {err_detail}")
+        try:
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=300
+            )
+        except subprocess.TimeoutExpired:
+            errors.append(f"{out_name}: tempo esgotado no ffmpeg")
         else:
-            files.append(out_path)
+            if result.returncode != 0 or not out_path.exists():
+                err_detail = result.stderr.strip().splitlines()
+                err_detail = err_detail[-1] if err_detail else "falha no ffmpeg"
+                errors.append(f"{out_name}: {err_detail}")
+            else:
+                files.append(out_path)
 
         if progress:
             progress(100.0 * i / total, out_name)
@@ -242,6 +272,21 @@ def split_file(
     is_cancelled: CancelCheck | None = None,
 ) -> SplitResult:
     start = time.time()
+
+    if not config.adaptive and not is_valid_threshold(config.threshold):
+        return SplitResult(
+            success=False,
+            input_file=filepath,
+            error=f"Threshold invalido: {config.threshold!r} (use algo como -40dB)",
+            elapsed=time.time() - start,
+        )
+    if not is_valid_prefix(config.prefix):
+        return SplitResult(
+            success=False,
+            input_file=filepath,
+            error="Prefixo invalido: use apenas letras, numeros, '_' e '-'",
+            elapsed=time.time() - start,
+        )
 
     if not filepath.exists():
         return SplitResult(

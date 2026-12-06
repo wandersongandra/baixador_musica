@@ -1,4 +1,7 @@
-fastapi>=0.115
-uvicorn>=0.30
-yt-dlp>=2024.1.1
-python-multipart>=0.0.9
+# Dependencias de execucao, fixadas nas versoes testadas (Python 3.13).
+# O yt-dlp quebra quando o YouTube muda: atualize-o com frequencia
+# (pip install -U yt-dlp), rode `pytest` e atualize esta linha.
+fastapi==0.165.2
+uvicorn==0.55.0
+yt-dlp==2026.12.6
+python-multipart==0.0.34

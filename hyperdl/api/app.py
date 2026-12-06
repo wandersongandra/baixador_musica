@@ -1,7 +1,9 @@
 """Aplicacao FastAPI do Hyper Downloader."""
 
+import os
 import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -9,7 +11,8 @@ from fastapi.staticfiles import StaticFiles
 
 from hyperdl import APP_NAME, __version__
 from hyperdl.api import files as files_api
-from hyperdl.api.jobs import JobManager
+from hyperdl.api import security
+from hyperdl.api.jobs import JobManager, TooManyJobs
 from hyperdl.api.schemas import DownloadRequest, SettingsModel, SplitRequest
 from hyperdl.core import downloader, splitter
 from hyperdl.core.utils import ensure_ffmpeg, ensure_yt_dlp
@@ -17,8 +20,53 @@ from hyperdl.settings import settings
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "web" / "static"
 
-app = FastAPI(title=f"{APP_NAME} Web", version=__version__)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    for root in files_api.content_dirs():
+        root.mkdir(parents=True, exist_ok=True)
+    yield
+
+
+app = FastAPI(title=f"{APP_NAME} Web", version=__version__, lifespan=lifespan)
+security.install(app)
 jobs = JobManager()
+
+# Quantos jobs podem executar ao mesmo tempo (os demais ficam "na fila").
+MAX_RUNNING = max(1, int(os.environ.get("HYPERDL_MAX_RUNNING", "2")))
+_run_slots = threading.BoundedSemaphore(MAX_RUNNING)
+
+
+def _rel(path: Path | str | None) -> str | None:
+    """Caminho relativo a BASE_DIR (sem expor a estrutura do servidor)."""
+    if path is None:
+        return None
+    p = Path(path)
+    try:
+        return p.resolve().relative_to(files_api.BASE_DIR).as_posix()
+    except (ValueError, OSError):
+        return str(path)
+
+
+def _run_queued(job: dict, target, *args):
+    """Executa ``target`` respeitando o limite de jobs simultaneos."""
+    cancel = job["cancel"]
+    while not _run_slots.acquire(timeout=0.5):
+        if cancel.is_set():
+            job["status"] = "cancelled"
+            job["message"] = "Cancelado pelo usuário"
+            job["finished"] = time.time()
+            return
+    try:
+        if cancel.is_set():
+            job["status"] = "cancelled"
+            job["message"] = "Cancelado pelo usuário"
+            job["finished"] = time.time()
+            return
+        target(job, *args)
+    finally:
+        _run_slots.release()
 
 
 def _get_job(job_id: str) -> dict:
@@ -46,7 +94,7 @@ def _run_download_job(job: dict, req: DownloadRequest):
         audio_format=req.audio_format,
         audio_quality=req.audio_quality,
         video_quality=req.video_quality,
-        output_dir=Path(req.output_dir),
+        output_dir=files_api.safe_resolve(req.output_dir),
         playlist=req.playlist,
         playlist_items=req.playlist_items,
         sponsorblock=req.sponsorblock,
@@ -87,7 +135,7 @@ def _run_download_job(job: dict, req: DownloadRequest):
                 title=p.title,
                 percent=p.percent,
                 error=p.error,
-                filename=p.filename,
+                filename=_rel(p.filename),
             )
 
     try:
@@ -106,7 +154,7 @@ def _run_download_job(job: dict, req: DownloadRequest):
                     "url": r.url,
                     "success": r.success,
                     "title": r.title,
-                    "filename": r.filename,
+                    "filename": _rel(r.filename),
                     "error": r.error,
                 }
                 for r in stats.results
@@ -114,17 +162,17 @@ def _run_download_job(job: dict, req: DownloadRequest):
         }
         if cancel.is_set():
             job["status"] = "cancelled"
-            job["message"] = "Cancelado pelo usuario"
+            job["message"] = "Cancelado pelo usuário"
         elif stats.failed > 0:
             job["status"] = "completed"
             job["message"] = (
-                f"Concluido com {stats.failed} falha(s): "
+                f"Concluído com {stats.failed} falha(s): "
                 f"{stats.success} ok, {stats.skipped} pulados"
             )
         else:
             job["status"] = "completed"
             job["message"] = (
-                f"Concluido: {stats.success} ok, {stats.skipped} pulados"
+                f"Concluído: {stats.success} ok, {stats.skipped} pulados"
             )
     except Exception as e:
         job["status"] = "failed"
@@ -150,9 +198,9 @@ def _run_split_job(job: dict, filepath: Path, cfg: splitter.SplitConfig):
             filepath, cfg, on_progress, lambda: cancel.is_set()
         )
         job["result"] = {
-            "input_file": str(result.input_file),
-            "output_dir": str(result.output_dir) if result.output_dir else None,
-            "tracks": [str(t) for t in result.tracks],
+            "input_file": _rel(result.input_file),
+            "output_dir": _rel(result.output_dir),
+            "tracks": [_rel(t) for t in result.tracks],
             "track_count": result.track_count,
             "segments_found": result.segments_found,
             "total_duration": result.total_duration,
@@ -161,7 +209,7 @@ def _run_split_job(job: dict, filepath: Path, cfg: splitter.SplitConfig):
         }
         if cancel.is_set():
             job["status"] = "cancelled"
-            job["message"] = "Cancelado pelo usuario"
+            job["message"] = "Cancelado pelo usuário"
         elif result.error:
             job["status"] = "failed"
             job["message"] = result.error
@@ -190,8 +238,8 @@ def health():
 @app.get("/api/defaults")
 def defaults():
     return {
-        "audio_formats": sorted(downloader.AUDIO_FORMATS),
-        "video_quals": sorted(downloader.VIDEO_QUALS),
+        "audio_formats": list(downloader.AUDIO_FORMAT_ORDER),
+        "video_quals": list(downloader.VIDEO_QUAL_ORDER),
         "split_formats": list(splitter.FORMAT_CODEC_MAP.keys()),
         "audio_format": downloader.DEFAULT_AUDIO_FMT,
         "audio_quality": downloader.DEFAULT_AUDIO_QUAL,
@@ -229,10 +277,15 @@ def start_download(req: DownloadRequest):
         raise HTTPException(400, "Modo invalido: use 'audio' ou 'video'")
     if not ensure_yt_dlp():
         raise HTTPException(503, "yt-dlp nao instalado")
-    job = jobs.create("download", output_dir=req.output_dir)
-    job["urls"] = [u.strip() for u in req.urls if u.strip()]
-    job["request"] = {**req.model_dump(), "urls": job["urls"]}
-    thread = threading.Thread(target=_run_download_job, args=(job, req), daemon=True)
+    try:
+        job = jobs.create("download", output_dir=req.output_dir)
+    except TooManyJobs as e:
+        raise HTTPException(429, str(e)) from e
+    job["urls"] = list(req.urls)
+    job["request"] = req.model_dump()
+    thread = threading.Thread(
+        target=_run_queued, args=(job, _run_download_job, req), daemon=True
+    )
     job["thread"] = thread
     thread.start()
     return {"id": job["id"]}
@@ -249,7 +302,7 @@ def start_split(req: SplitRequest):
         raise HTTPException(503, "FFmpeg nao encontrado no PATH")
 
     cfg = splitter.SplitConfig(
-        output_dir=Path(req.output_dir),
+        output_dir=files_api.safe_resolve(req.output_dir),
         threshold=req.threshold,
         min_silence=req.min_silence,
         min_track=req.min_track,
@@ -261,9 +314,12 @@ def start_split(req: SplitRequest):
         digits=req.digits,
         adaptive=req.adaptive,
     )
-    job = jobs.create("split", file=str(p), output_dir=req.output_dir)
+    try:
+        job = jobs.create("split", file=_rel(p), output_dir=req.output_dir)
+    except TooManyJobs as e:
+        raise HTTPException(429, str(e)) from e
     thread = threading.Thread(
-        target=_run_split_job, args=(job, p, cfg), daemon=True
+        target=_run_queued, args=(job, _run_split_job, p, cfg), daemon=True
     )
     job["thread"] = thread
     thread.start()

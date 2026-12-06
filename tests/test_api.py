@@ -49,11 +49,11 @@ def test_settings_roundtrip(isolated):
 
 
 def test_settings_partial_update_preserves_other_keys(isolated):
-    client.put("/api/settings", json={"output_dir": "musicas", "threshold": "-45dB"})
+    client.put("/api/settings", json={"output_dir": "downloads/musicas", "threshold": "-45dB"})
     client.put("/api/settings", json={"threshold": "-40dB"})
     r = client.get("/api/settings")
     assert r.json()["threshold"] == "-40dB"
-    assert r.json()["output_dir"] == "musicas"
+    assert r.json()["output_dir"] == "downloads/musicas"
     assert r.json()["split_dir"] == "separado"
     assert r.json()["min_silence"] == 1.0
 
@@ -105,7 +105,7 @@ def test_upload_split_flow(isolated):
 
     r = client.post(
         "/api/split",
-        json={"file": path, "min_track": 5.0, "output_dir": str(isolated / "out")},
+        json={"file": path, "min_track": 5.0, "output_dir": "separado/out"},
     )
     assert r.status_code == 200
     job_id = r.json()["id"]
@@ -120,7 +120,7 @@ def test_upload_split_flow(isolated):
 
     r = client.delete(f"/api/jobs/{job_id}")
     assert r.status_code == 200
-    assert (isolated / "out" / "album_test").is_dir()
+    assert (isolated / "separado" / "out" / "album_test").is_dir()
 
 
 def test_upload_rejects_bad_extension():
