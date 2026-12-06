@@ -2,6 +2,7 @@
 
 from pydantic import BaseModel, Field, field_validator
 
+from hyperdl.api.files import validate_output_dir
 from hyperdl.core import downloader, splitter
 
 _AUDIO_QUALS = {str(i) for i in range(10)}
@@ -13,8 +14,11 @@ def _check_member(value: str, allowed: set[str], name: str) -> str:
     return value
 
 
+MAX_URLS = 50
+
+
 class DownloadRequest(BaseModel):
-    urls: list[str] = Field(min_length=1)
+    urls: list[str] = Field(min_length=1, max_length=MAX_URLS)
     mode: str = "audio"
     audio_format: str = downloader.DEFAULT_AUDIO_FMT
     audio_quality: str = downloader.DEFAULT_AUDIO_QUAL
@@ -29,6 +33,34 @@ class DownloadRequest(BaseModel):
     retries: int = Field(default=downloader.DEFAULT_RETRIES, ge=0, le=50)
     concurrent: int = Field(default=downloader.DEFAULT_CONCURRENT, ge=1, le=16)
     simulate: bool = False
+
+    @field_validator("urls")
+    @classmethod
+    def _urls(cls, v: list[str]) -> list[str]:
+        cleaned = [u.strip() for u in v if u and u.strip()]
+        if not cleaned:
+            raise ValueError("Informe ao menos uma URL")
+        for u in cleaned:
+            if not downloader.is_allowed_url(u):
+                domains = ", ".join(downloader.allowed_domains())
+                raise ValueError(
+                    f"URL nao permitida: {u[:80]!r} (dominios aceitos: {domains})"
+                )
+        return cleaned
+
+    @field_validator("output_dir")
+    @classmethod
+    def _output_dir(cls, v: str) -> str:
+        return validate_output_dir(v)
+
+    @field_validator("playlist_items")
+    @classmethod
+    def _playlist_items(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        if not downloader.PLAYLIST_ITEMS_RE.match(v):
+            raise ValueError("itens da playlist invalidos (ex.: 1-10,15)")
+        return v.strip()
 
     @field_validator("mode")
     @classmethod
@@ -72,6 +104,25 @@ class SplitRequest(BaseModel):
     def _fmt(cls, v: str) -> str:
         return _check_member(v, set(splitter.FORMAT_CODEC_MAP), "formato")
 
+    @field_validator("output_dir")
+    @classmethod
+    def _output_dir(cls, v: str) -> str:
+        return validate_output_dir(v)
+
+    @field_validator("threshold")
+    @classmethod
+    def _threshold(cls, v: str) -> str:
+        if not splitter.is_valid_threshold(v):
+            raise ValueError("threshold invalido (ex.: -40dB)")
+        return v
+
+    @field_validator("prefix")
+    @classmethod
+    def _prefix(cls, v: str) -> str:
+        if not splitter.is_valid_prefix(v):
+            raise ValueError("prefixo invalido: use letras, numeros, '_' e '-'")
+        return v
+
 
 class SettingsModel(BaseModel):
     output_dir: str = "downloads"
@@ -88,6 +139,25 @@ class SettingsModel(BaseModel):
     embed_metadata: bool = True
     embed_thumbnail: bool = True
     adaptive: bool = False
+
+    @field_validator("output_dir", "split_dir")
+    @classmethod
+    def _dirs(cls, v: str) -> str:
+        return validate_output_dir(v)
+
+    @field_validator("threshold")
+    @classmethod
+    def _threshold(cls, v: str) -> str:
+        if not splitter.is_valid_threshold(v):
+            raise ValueError("threshold invalido (ex.: -40dB)")
+        return v
+
+    @field_validator("split_prefix")
+    @classmethod
+    def _prefix(cls, v: str) -> str:
+        if not splitter.is_valid_prefix(v):
+            raise ValueError("prefixo invalido: use letras, numeros, '_' e '-'")
+        return v
 
     @field_validator("audio_format")
     @classmethod
